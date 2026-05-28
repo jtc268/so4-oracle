@@ -3,6 +3,7 @@ use tower_service::Service;
 use worker::*;
 
 pub mod binance;
+pub mod coinbase;
 
 fn router() -> Router {
     Router::new().route("/", get(root))
