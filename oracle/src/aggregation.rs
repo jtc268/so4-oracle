@@ -36,6 +36,21 @@ pub struct MedianAggregationResult {
     pub skipped_tokens: Vec<SkippedToken>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedSourcePrice {
+    pub source: String,
+    pub token: String,
+    pub price: i128,
+    pub deviation_from_median: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlierAggregationResult {
+    pub prices: Vec<MedianPrice>,
+    pub skipped_tokens: Vec<SkippedToken>,
+    pub rejected_sources: Vec<RejectedSourcePrice>,
+}
+
 pub fn aggregate_median_prices(source_prices: &[SourcePrice]) -> MedianAggregationResult {
     let mut prices_by_token: BTreeMap<&str, Vec<i128>> = BTreeMap::new();
     for source_price in source_prices {
@@ -73,6 +88,80 @@ pub fn aggregate_median_prices(source_prices: &[SourcePrice]) -> MedianAggregati
     }
 }
 
+pub fn aggregate_median_prices_with_outlier_rejection(
+    source_prices: &[SourcePrice],
+) -> OutlierAggregationResult {
+    let mut prices_by_token: BTreeMap<&str, Vec<&SourcePrice>> = BTreeMap::new();
+    for source_price in source_prices {
+        prices_by_token
+            .entry(&source_price.token)
+            .or_default()
+            .push(source_price);
+    }
+
+    let mut prices = Vec::new();
+    let mut skipped_tokens = Vec::new();
+    let mut rejected_sources = Vec::new();
+
+    for (token, token_source_prices) in prices_by_token {
+        if token_source_prices.len() < 2 {
+            log_insufficient_sources(token, token_source_prices.len());
+            skipped_tokens.push(SkippedToken {
+                token: token.to_string(),
+                source_count: token_source_prices.len(),
+            });
+            continue;
+        }
+
+        let mut raw_prices: Vec<i128> = token_source_prices
+            .iter()
+            .map(|source_price| source_price.price)
+            .collect();
+        raw_prices.sort_unstable();
+        let initial_median = median_sorted_prices(&raw_prices);
+        let std_dev = standard_deviation(&raw_prices);
+        let rejection_threshold = std_dev * 3.0;
+
+        let mut filtered_prices = Vec::new();
+        for source_price in token_source_prices {
+            let deviation = abs_diff(source_price.price, initial_median);
+            if (deviation as f64) > rejection_threshold {
+                log_rejected_source(token, &source_price.source, deviation, std_dev);
+                rejected_sources.push(RejectedSourcePrice {
+                    source: source_price.source.clone(),
+                    token: source_price.token.clone(),
+                    price: source_price.price,
+                    deviation_from_median: deviation,
+                });
+            } else {
+                filtered_prices.push(source_price.price);
+            }
+        }
+
+        if filtered_prices.len() < 2 {
+            log_insufficient_sources(token, filtered_prices.len());
+            skipped_tokens.push(SkippedToken {
+                token: token.to_string(),
+                source_count: filtered_prices.len(),
+            });
+            continue;
+        }
+
+        filtered_prices.sort_unstable();
+        prices.push(MedianPrice {
+            token: token.to_string(),
+            price: median_sorted_prices(&filtered_prices),
+            source_count: filtered_prices.len(),
+        });
+    }
+
+    OutlierAggregationResult {
+        prices,
+        skipped_tokens,
+        rejected_sources,
+    }
+}
+
 fn median_sorted_prices(sorted_prices: &[i128]) -> i128 {
     let mid = sorted_prices.len() / 2;
     if sorted_prices.len() % 2 == 1 {
@@ -81,6 +170,31 @@ fn median_sorted_prices(sorted_prices: &[i128]) -> i128 {
         let lower = sorted_prices[mid - 1];
         let upper = sorted_prices[mid];
         lower + ((upper - lower) / 2)
+    }
+}
+
+fn standard_deviation(prices: &[i128]) -> f64 {
+    if prices.is_empty() {
+        return 0.0;
+    }
+
+    let mean = prices.iter().map(|price| *price as f64).sum::<f64>() / prices.len() as f64;
+    let variance = prices
+        .iter()
+        .map(|price| {
+            let delta = *price as f64 - mean;
+            delta * delta
+        })
+        .sum::<f64>()
+        / prices.len() as f64;
+    variance.sqrt()
+}
+
+fn abs_diff(left: i128, right: i128) -> i128 {
+    if left >= right {
+        left - right
+    } else {
+        right - left
     }
 }
 
@@ -93,9 +207,22 @@ fn log_insufficient_sources(token: &str, source_count: usize) {
     eprintln!("{message}");
 }
 
+fn log_rejected_source(token: &str, source: &str, deviation: i128, std_dev: f64) {
+    let message = format!(
+        "rejecting {source} price for {token}: deviation {deviation} exceeds 3σ threshold {}",
+        std_dev * 3.0
+    );
+    #[cfg(target_arch = "wasm32")]
+    worker::console_warn!("{}", message);
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{message}");
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{aggregate_median_prices, SourcePrice};
+    use super::{
+        aggregate_median_prices, aggregate_median_prices_with_outlier_rejection, SourcePrice,
+    };
 
     #[test]
     fn computes_median_for_three_source_prices() {
@@ -149,5 +276,38 @@ mod tests {
         assert_eq!(result.prices[0].price, 101);
         assert_eq!(result.skipped_tokens.len(), 1);
         assert_eq!(result.skipped_tokens[0].token, "ETH");
+    }
+
+    #[test]
+    fn removes_ten_x_outlier_before_final_median() {
+        let mut prices = Vec::new();
+        for price in 100..=110 {
+            prices.push(SourcePrice::new(format!("source-{price}"), "BTC", price));
+        }
+        prices.push(SourcePrice::new("bad-source", "BTC", 1000));
+
+        let result = aggregate_median_prices_with_outlier_rejection(&prices);
+
+        assert_eq!(result.rejected_sources.len(), 1);
+        assert_eq!(result.rejected_sources[0].source, "bad-source");
+        assert_eq!(result.rejected_sources[0].price, 1000);
+        assert_eq!(result.prices.len(), 1);
+        assert_eq!(result.prices[0].token, "BTC");
+        assert_eq!(result.prices[0].price, 105);
+        assert_eq!(result.prices[0].source_count, 11);
+        assert!(result.skipped_tokens.is_empty());
+    }
+
+    #[test]
+    fn keeps_two_source_token_when_no_price_exceeds_threshold() {
+        let result = aggregate_median_prices_with_outlier_rejection(&[
+            SourcePrice::new("source-a", "ETH", 100),
+            SourcePrice::new("source-b", "ETH", 1000),
+        ]);
+
+        assert!(result.rejected_sources.is_empty());
+        assert_eq!(result.prices.len(), 1);
+        assert_eq!(result.prices[0].price, 550);
+        assert!(result.skipped_tokens.is_empty());
     }
 }
