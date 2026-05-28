@@ -2,6 +2,7 @@ use axum::{routing::get, Router};
 use tower_service::Service;
 use worker::*;
 
+pub mod aggregation;
 pub mod binance;
 
 fn router() -> Router {
